@@ -1,0 +1,10 @@
+*.har
+*_slides/
+*.pptx
+
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+.claude/
