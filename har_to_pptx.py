@@ -9,7 +9,6 @@ Usage:
 
 import base64
 import json
-import re
 import sys
 from pathlib import Path
 
@@ -17,7 +16,7 @@ from PIL import Image
 from pptx import Presentation
 from pptx.util import Emu
 
-SLIDE_URL_PATTERN = re.compile(r"/slide/([0-9a-f-]+)/image")
+MIN_IMAGE_BYTES = 20_000  # skip icons/logos; real slides are much larger
 
 
 def pick_har_file() -> Path | None:
@@ -43,44 +42,66 @@ def extract_images(har_path: Path, out_dir: Path) -> list[Path]:
 
     for entry in har["log"]["entries"]:
         url = entry["request"]["url"]
-        m = SLIDE_URL_PATTERN.search(url)
-        if not m:
-            continue
-        slide_id = m.group(1)
-        if slide_id not in best:
-            order.append(slide_id)
-            best[slide_id] = {"text": "", "mime": "image/png"}
-
-        if "thumb=true" in url:
-            continue
         content = entry.get("response", {}).get("content", {})
+        mime = content.get("mimeType", "")
+        if not mime.startswith("image/"):
+            continue
+        if content.get("encoding") != "base64":
+            continue
         text = content.get("text")
         if not text:
             continue
-        if len(text) > len(best[slide_id]["text"]):
-            best[slide_id] = {"text": text, "mime": content.get("mimeType", "image/png")}
+        # Strip query string so the same image at different quality params deduplicates
+        dedup_key = url.split("?")[0]
+        if dedup_key not in best:
+            order.append(dedup_key)
+            best[dedup_key] = {"text": "", "mime": mime}
+        if len(text) > len(best[dedup_key]["text"]):
+            best[dedup_key] = {"text": text, "mime": mime}
 
     out_dir.mkdir(parents=True, exist_ok=True)
     saved: list[Path] = []
-    for idx, slide_id in enumerate(order, 1):
-        rec = best[slide_id]
-        if not rec["text"]:
-            print(f"  warn: slide #{idx:02d} ({slide_id[:8]}) had no full-size image in HAR — skipping")
-            continue
-        ext = ".jpg" if "jpeg" in rec["mime"] else ".png"
+    idx = 0
+    skipped = 0
+    for dedup_key in order:
+        rec = best[dedup_key]
         try:
             data = base64.b64decode(rec["text"])
-        except Exception as e:
-            print(f"  skip {slide_id[:8]}: base64 decode failed ({e})")
+        except Exception:
+            skipped += 1
             continue
+        if len(data) < MIN_IMAGE_BYTES:
+            skipped += 1
+            continue
+        idx += 1
+        mime = rec["mime"]
+        raw_ext = mime.split("/")[-1].split(";")[0].strip()
+        ext = f".{raw_ext}" if raw_ext else ".png"
         out_path = out_dir / f"slide_{idx:02d}{ext}"
         out_path.write_bytes(data)
         saved.append(out_path)
 
+    if skipped:
+        print(f"  (skipped {skipped} small or undecodable images)")
     return saved
 
 
+PPTX_NATIVE = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".tiff", ".tif"}
+
+
+def to_pptx_compatible(img_path: Path) -> Path:
+    """Convert formats unsupported by pptx (e.g. webp) to PNG."""
+    if img_path.suffix.lower() in PPTX_NATIVE:
+        return img_path
+    png_path = img_path.with_suffix(".png")
+    with Image.open(img_path) as im:
+        im.save(png_path, "PNG")
+    return png_path
+
+
 def build_pptx(image_paths: list[Path], pptx_path: Path) -> None:
+    image_paths = [to_pptx_compatible(p) for p in image_paths]
+
     with Image.open(image_paths[0]) as im:
         px_w, px_h = im.size
 
