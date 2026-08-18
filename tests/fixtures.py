@@ -53,6 +53,29 @@ def har(entries, pages=None):
     return {"log": {"version": "1.2", "creator": {"name": "test"}, "pages": pages or [], "entries": entries}}
 
 
+def filtered_capture_har(base_url, entry_code="DECK2026"):
+    """
+    What Chrome exports when the Network panel is filtered to "Img".
+
+    Slide requests are fetch()es, so they are filtered out; only the handful of
+    real <img> resources survive, and the page itself is missing too.
+    """
+    entries = [
+        entry(f"{base_url}/_next/static/media/keyboard-left-icon.svg", "image/svg+xml",
+              b'<svg width="9" height="10"/>', encoding="raw",
+              headers={"cookie": "ssid=live-session; viewerId=v-1; fingerprint=f-1",
+                       "referer": f"{base_url}/e/{entry_code}"}),
+        entry(f"{base_url}/_next/static/media/keyboard-right-icon.svg", "image/svg+xml",
+              b'<svg width="9" height="10"/>', encoding="raw",
+              headers={"cookie": "ssid=live-session; viewerId=v-1; fingerprint=f-1",
+                       "referer": f"{base_url}/e/{entry_code}"}),
+    ]
+    for item in entries:
+        item["_resourceType"] = "image"
+    pages = [{"id": "page_1", "title": f"{base_url}/e/{entry_code}"}]
+    return har(entries, pages=pages)
+
+
 def netroadshow_har(n_slides=10):
     """NetRoadshow shape: thumbnails preloaded in order, full images on view, plus UI icons."""
     entries = [

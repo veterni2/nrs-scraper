@@ -10,6 +10,7 @@ capture are slides rather than by matching a hard-coded URL pattern.
 
 1. Open the presentation in Chrome.
 2. Open DevTools (F12) → **Network** tab, tick **Preserve log**, start recording.
+   Leave the filter set to **All** — see [no slides at all](#when-the-har-has-no-slides-at-all).
 3. Load the deck and click through the slides.
 4. Right-click in the Network panel → **Export HAR** →
    **Save all as HAR (with sensitive data)**.
@@ -75,6 +76,33 @@ $ python har_to_pptx.py deck.har --report
   ->   53 x   262,410 B median  example.com/proxy/api/files/{id}/{id}/slideshow/{id}.*?t
         6 x     1,240 B median  example.com/static/{id}-icon.*?  [thumbnail/icon shaped]
 ```
+
+## When the HAR has no slides at all
+
+The most common capture mistake is leaving a **filter on in the Network panel**.
+Chrome exports only what the panel is currently showing, and presentation players
+request their slides with JavaScript — so Chrome files them under **Fetch/XHR**,
+not **Img**. Filtering to "Img" therefore hides every slide, and the exported HAR
+comes back holding little more than a couple of interface icons.
+
+Set the filter to **All** before exporting.
+
+If the capture still has its cookies, the deck can be rebuilt anyway: the tool
+asks the site itself for the slide list, then downloads it. This is the one part
+that has to know about specific sites, so it lives in a small adapter registry
+(`SITE_ADAPTERS`) — currently Deal Roadshow / Finsight, which is looked up from
+the `/e/<entryCode>` page URL in the capture. Everything else in the tool is
+site-agnostic. Adding a site means adding one function.
+
+```
+$ python har_to_pptx.py QTS.har
+  Asking dealroadshow.finsight.com for the slide list of 'QTS2026ODYSSEY'...
+  'QTS Project Odyssey' has 39 slides.
+  39 slide(s) have no data in the HAR; trying to download them...
+  Recovered 39 slide(s) by re-downloading.
+```
+
+`--no-fetch` disables this along with every other network call.
 
 ## When the HAR has no image data
 

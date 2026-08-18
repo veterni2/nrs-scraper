@@ -368,6 +368,165 @@ class TestDegenerateInput(TempDirCase):
         self.assertEqual(len(slides_in(har_path)), 4)
 
 
+class TestSiteRecovery(TempDirCase):
+    """
+    A capture filtered to "Img" holds no slides at all — the player fetch()es them,
+    so they file under Fetch/XHR. The deck is still recoverable from the site's API
+    as long as the capture kept the session cookies.
+    """
+
+    ENTRY_CODE = "DECK2026"
+    COOKIE = "ssid=live-session; viewerId=v-1; fingerprint=f-1"
+
+    def setUp(self):
+        super().setUp()
+        self.n = 5
+        self.slide_ids = [f"{i:08x}-eeee-ffff-0000-111111111111" for i in range(1, self.n + 1)]
+        self.root = "/deal-1/pres-1/slideshow/dealroadshow"
+        bodies = {sid: fixtures.jpeg(1600, 900, i) for i, sid in enumerate(self.slide_ids)}
+        self.rpc_calls = []
+        case = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _reject(self):
+                self.send_response(403)
+                self.end_headers()
+
+            def do_POST(self):
+                if self.path != "/proxy/api/rpc":
+                    self.send_error(404)
+                    return
+                if self.headers.get("cookie") != case.COOKIE:
+                    self._reject()
+                    return
+                body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+                case.rpc_calls.append(body)
+                if body["params"]["payload"]["entryCode"] != case.ENTRY_CODE:
+                    payload = {"jsonrpc": "2.0", "error": {"code": -1, "message": "no such deck"}}
+                else:
+                    payload = {"jsonrpc": "2.0", "result": {"payload": {
+                        "name": "Recovered Deck",
+                        "presentation": {"slideShow": [
+                            {"id": sid, "urls": {"jpeg": f"{case.root}/{sid}.jpeg"},
+                             "name": f"Slide #{i}"}
+                            for i, sid in enumerate(case.slide_ids, start=1)
+                        ]},
+                    }}}
+                raw = json.dumps(payload).encode()
+                self.send_response(200)
+                self.send_header("content-type", "application/json")
+                self.send_header("content-length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self):
+                path = self.path.split("?")[0]
+                if not path.startswith("/proxy/api/files"):
+                    self.send_error(404)
+                    return
+                if self.headers.get("cookie") != case.COOKIE:
+                    self._reject()
+                    return
+                body = bodies.get(path.rsplit("/", 1)[-1].rsplit(".", 1)[0])
+                if not body:
+                    self.send_error(404)
+                    return
+                self.send_response(200)
+                self.send_header("content-type", "image/jpeg")
+                self.send_header("content-length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        self.server = socketserver.ThreadingTCPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown)
+        self.base = f"http://127.0.0.1:{self.server.server_address[1]}"
+
+        # Point the Deal Roadshow adapter at the local stand-in.
+        original = H.DEAL_ROADSHOW_URL_RE
+        H.DEAL_ROADSHOW_URL_RE = __import__("re").compile(
+            r"(https?)://(127\.0\.0\.1:\d+)/e/([^/?#]+)"
+        )
+        self.addCleanup(lambda: setattr(H, "DEAL_ROADSHOW_URL_RE", original))
+
+        self._old_proxies = {k: os.environ.get(k) for k in ("http_proxy", "HTTP_PROXY")}
+        for key in self._old_proxies:
+            os.environ.pop(key, None)
+        os.environ["no_proxy"] = "127.0.0.1,localhost"
+
+        def restore():
+            for key, value in self._old_proxies.items():
+                if value is not None:
+                    os.environ[key] = value
+
+        self.addCleanup(restore)
+
+    def test_deck_is_rebuilt_from_the_site(self):
+        import hashlib
+
+        har = fixtures.filtered_capture_har(self.base, self.ENTRY_CODE)
+        code, har_path = run(har, self.tmp)
+        self.assertEqual(code, 0)
+        got = [hashlib.md5(p.read_bytes()).hexdigest() for p in slides_in(har_path)]
+        want = [hashlib.md5(fixtures.jpeg(1600, 900, i)).hexdigest() for i in range(self.n)]
+        self.assertEqual(got, want)
+        self.assertTrue(har_path.with_suffix(".pptx").exists())
+
+    def test_entry_code_comes_from_the_captured_page(self):
+        har = fixtures.filtered_capture_har(self.base, self.ENTRY_CODE)
+        run(har, self.tmp)
+        self.assertEqual(len(self.rpc_calls), 1)
+        params = self.rpc_calls[0]["params"]
+        self.assertEqual(params["payload"]["entryCode"], self.ENTRY_CODE)
+        self.assertEqual(params["headers"]["ssid"], "live-session")
+
+    def test_unknown_deck_is_reported_not_crashed(self):
+        har = fixtures.filtered_capture_har(self.base, "NOT-A-DECK")
+        code, har_path = run(har, self.tmp)
+        self.assertEqual(code, 1)
+        self.assertEqual(slides_in(har_path), [])
+
+    def test_no_fetch_skips_site_recovery(self):
+        har = fixtures.filtered_capture_har(self.base, self.ENTRY_CODE)
+        code, _ = run(har, self.tmp, extra_args=["--no-fetch"])
+        self.assertEqual(code, 1)
+        self.assertEqual(self.rpc_calls, [])
+
+    def test_capture_without_cookies_is_not_recoverable(self):
+        har = fixtures.filtered_capture_har(self.base, self.ENTRY_CODE)
+        for item in har["log"]["entries"]:
+            item["request"]["headers"] = [
+                h for h in item["request"]["headers"] if h["name"] != "cookie"
+            ]
+        code, _ = run(har, self.tmp)
+        self.assertEqual(code, 1)
+        self.assertEqual(self.rpc_calls, [])
+
+
+class TestFilteredCaptureDiagnostic(TempDirCase):
+    def test_empty_capture_names_the_filter_trap(self):
+        import contextlib
+
+        har = fixtures.filtered_capture_har("https://nowhere.invalid", "X")
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code, _ = run(har, self.tmp, extra_args=["--no-fetch"])
+        output = buffer.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn("Fetch/XHR", output)
+        self.assertIn("Img", output)
+
+    def test_helpers_read_the_capture(self):
+        har = fixtures.filtered_capture_har("https://drs.test", "ABC")
+        self.assertEqual(H.primary_host(har), "drs.test")
+        self.assertEqual(H.cookie_jar("a=1; b=2")["b"], "2")
+        self.assertIn("https://drs.test/e/ABC", list(H.page_urls(har)))
+
+
 class TestRealCapture(unittest.TestCase):
     """
     Runs against a real Deal Roadshow capture when one is available.

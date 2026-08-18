@@ -564,6 +564,172 @@ def har_cookies(har: dict, host: str) -> str:
     return "; ".join(f"{k}={v}" for k, v in jar.items())
 
 
+def cookie_jar(cookie: str) -> dict[str, str]:
+    jar = {}
+    for part in cookie.split(";"):
+        if "=" in part:
+            name, _, value = part.strip().partition("=")
+            jar[name] = value
+    return jar
+
+
+def primary_host(har: dict) -> str:
+    """The host the capture was recorded on."""
+    for page in har.get("log", {}).get("pages", []):
+        host = urlparse(page.get("title", "")).netloc
+        if host:
+            return host
+    counts: dict[str, int] = {}
+    for entry in har.get("log", {}).get("entries", []):
+        host = urlparse((entry.get("request") or {}).get("url", "")).netloc
+        if host:
+            counts[host] = counts.get(host, 0) + 1
+    return max(counts, key=counts.get) if counts else ""
+
+
+def any_user_agent(har: dict) -> str:
+    for entry in har.get("log", {}).get("entries", []):
+        agent = header_value((entry.get("request") or {}).get("headers") or [], "user-agent")
+        if agent:
+            return agent
+    return "Mozilla/5.0"
+
+
+def page_urls(har: dict):
+    """Every URL the capture knows about, including the pages it was recorded on."""
+    for page in har.get("log", {}).get("pages", []):
+        yield page.get("title", "")
+    for entry in har.get("log", {}).get("entries", []):
+        request = entry.get("request") or {}
+        yield request.get("url", "")
+        yield header_value(request.get("headers") or [], "referer")
+
+
+# ---------------------------------------------------------------------------
+# Site adapters
+#
+# A capture can contain no slide requests at all - filtering the Network panel
+# to "Img" does it, because players that fetch() their slides file them under
+# Fetch/XHR instead. When the generic path finds nothing, a site adapter can
+# still rebuild the deck from the site's own API using the captured cookies.
+# ---------------------------------------------------------------------------
+
+DEAL_ROADSHOW_URL_RE = re.compile(r"(https?)://([^/]*finsight\.com)/e/([^/?#]+)", re.I)
+
+
+def recover_deal_roadshow(har: dict, cookie: str) -> list[ImageRecord] | None:
+    """Ask Deal Roadshow for the slide list of the deck this capture was taken on."""
+    scheme = host = entry_code = None
+    for candidate in page_urls(har):
+        match = DEAL_ROADSHOW_URL_RE.match(candidate or "")
+        if match:
+            scheme, host, entry_code = match.group(1), match.group(2), match.group(3)
+            break
+    if not host:
+        return None
+
+    jar = cookie_jar(cookie)
+    if not jar.get("ssid"):
+        return None
+
+    agent = any_user_agent(har)
+    referer = f"{scheme}://{host}/e/{entry_code}"
+    method = "roadshow.get_presentable_by_entry_code"
+    body = json.dumps({
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": {
+            "headers": {
+                "ssid": jar.get("ssid"),
+                "viewerId": jar.get("viewerId"),
+                "userAgent": agent,
+                "fingerprint": jar.get("fingerprint"),
+            },
+            "payload": {"entryCode": entry_code},
+        },
+        "id": "00000000-0000-4000-8000-000000000000",
+    }).encode()
+
+    request = urllib.request.Request(
+        f"{scheme}://{host}/proxy/api/rpc",
+        data=body,
+        headers={
+            "content-type": "application/json",
+            "accept": "*/*",
+            "accept-encoding": "identity",
+            "cookie": cookie,
+            "origin": f"{scheme}://{host}",
+            "referer": referer,
+            "user-agent": agent,
+            "x-jsonrpc-method": method,
+        },
+    )
+
+    print(f"  Asking {host} for the slide list of '{entry_code}'...")
+    try:
+        with urllib.request.urlopen(request, timeout=FETCH_TIMEOUT) as resp:
+            payload = json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        print(f"  The site refused the request (HTTP {exc.code}).")
+        return None
+    except Exception as exc:  # noqa: BLE001 - any failure just means no recovery
+        print(f"  Could not reach the site: {exc}")
+        return None
+
+    if "error" in payload:
+        print(f"  The site returned an error: {json.dumps(payload['error'])[:200]}")
+        return None
+
+    deck = (payload.get("result") or {}).get("payload") or {}
+    slides = ((deck.get("presentation") or {}).get("slideShow")) or []
+    if not slides:
+        print("  The site did not list any slides for this deck.")
+        return None
+
+    name = deck.get("name") or entry_code
+    print(f"  '{name}' has {len(slides)} slides.")
+
+    api_root = f"{scheme}://{host}/proxy/api/files"
+    records: list[ImageRecord] = []
+    for position, slide in enumerate(slides, start=1):
+        urls = slide.get("urls") or {}
+        rel = urls.get("jpeg") or urls.get("png") or urls.get("webp")
+        if not rel:
+            continue
+        parsed = urlparse(api_root + rel)
+        records.append(ImageRecord(
+            url=api_root + rel,
+            host=parsed.netloc,
+            path=parsed.path,
+            query="",
+            index=position,
+            mime="image/jpeg",
+            data=None,
+            declared_size=0,
+            req_headers=[("referer", f"{referer}/1"), ("user-agent", agent)],
+            source="site",
+            name=f"Slide {position}",
+        ))
+    return records or None
+
+
+SITE_ADAPTERS = [("Deal Roadshow", recover_deal_roadshow)]
+
+
+def recover_from_site(har: dict, cookie: str) -> list[ImageRecord] | None:
+    if not cookie:
+        return None
+    for name, adapter in SITE_ADAPTERS:
+        try:
+            records = adapter(har, cookie)
+        except Exception as exc:  # noqa: BLE001 - an adapter must never be fatal
+            print(f"  ({name} recovery failed: {exc})")
+            continue
+        if records:
+            return records
+    return None
+
+
 def build_request(rec: ImageRecord, cookie: str) -> urllib.request.Request:
     headers = {}
     for name, value in rec.req_headers:
@@ -729,6 +895,39 @@ def describe_families(families: list[Family], chosen: Family | None) -> None:
         )
 
 
+def explain_empty_capture(har: dict, har_path: Path) -> None:
+    """
+    Diagnose a capture that holds no slides at all.
+
+    The usual cause is a filter left on in the Network panel: Chrome exports only
+    what the filter shows, and presentation players request their slides with
+    fetch(), so the "Img" filter hides every one of them.
+    """
+    entries = har.get("log", {}).get("entries", [])
+    kinds = {e.get("_resourceType") for e in entries if e.get("_resourceType")}
+
+    print(f"  The capture holds {len(entries)} request(s)"
+          + (f" of type: {', '.join(sorted(kinds))}." if kinds else "."))
+    print()
+    if not kinds & {"fetch", "xhr"}:
+        print("  It contains no Fetch/XHR requests, which is where the slides live.")
+        print("  Presentation players load slides with JavaScript, so Chrome files")
+        print('  them under "Fetch/XHR" - the "Img" filter hides every one of them.')
+        print()
+        print("  Chrome exports only what the Network panel is currently showing, so")
+        print("  a filter left on is almost always the reason a capture comes back empty.")
+    else:
+        print("  No group of images in it looks like a deck.")
+    print()
+    print("  Re-capture with no filter:")
+    print("    1. Open the presentation, then DevTools (F12) -> Network.")
+    print('    2. Clear the filter box and select "All" - not "Img", not "Fetch/XHR".')
+    print('    3. Tick "Preserve log", then reload the page and click through the deck.')
+    print("    4. Right-click any request -> Export HAR ->")
+    print('       "Save all as HAR (with sensitive data)".')
+    print(f"    5. python har_to_pptx.py \"{har_path.name}\"")
+
+
 def explain_missing_data(
     har: dict, records: list[ImageRecord], listing: Path, har_path: Path, tried_network: bool
 ) -> None:
@@ -869,12 +1068,27 @@ def main(argv: list[str] | None = None) -> int:
     har = load_har(har_path)
 
     records, families, chosen = extract(har, args)
-    if not families:
-        print("This HAR contains no raster images at all.")
-        return finish(1)
+    cookie = resolve_cookie(args.cookie) or har_cookies(har, primary_host(har))
+
+    if not records and not args.no_fetch:
+        # Nothing deck-shaped was captured; the site itself may still know the deck.
+        recovered = recover_from_site(har, cookie)
+        if recovered:
+            records, chosen = recovered, None
+
     if not records:
-        describe_families(families, None)
-        print("\nCould not identify a slide group in this HAR.")
+        if families:
+            describe_families(families, None)
+            print("\nCould not identify a slide group in this HAR.")
+        else:
+            print("  No slide images were captured in this HAR.")
+        print()
+        explain_empty_capture(har, har_path)
+        if not cookie:
+            print()
+            print("  If you still have the presentation open, a session cookie lets")
+            print("  this script pull the deck straight from the site:")
+            print(f'    python har_to_pptx.py "{har_path.name}" --cookie "<paste it here>"')
         return finish(1)
 
     if chosen is not None:
@@ -897,7 +1111,7 @@ def main(argv: list[str] | None = None) -> int:
     tried_network = False
     if not args.no_fetch and any(r.data is None for r in records):
         tried_network = True
-        cookie = resolve_cookie(args.cookie) or har_cookies(har, records[0].host)
+        cookie = cookie or har_cookies(har, records[0].host)
         recovered, errors = refetch_missing(records, cookie)
         if recovered:
             print(f"  Recovered {recovered} slide(s) by re-downloading.")
